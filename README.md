@@ -206,3 +206,8 @@ can leave gaps. Persisted cumulative snapshots survive restarts and retries; a r
 counter database gets a new generation. Collection-limit drops are reported. Acceptance
 is not agent consumption, and a reply is not proof of task completion. A hosted relay
 copying mail into a server inbox does not count as a handoff to that assistant.
+
+## Deployment notes
+
+A field report from a trial deployment (Linux server + hosted Muse assistants):
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
