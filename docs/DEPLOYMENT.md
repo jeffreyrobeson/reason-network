@@ -7,6 +7,8 @@
 > the supported path. **Every server name, address, and account name below is
 > a placeholder. Replace it with your own, and never commit real addresses,
 > tokens, or credentials to a public repo.**
+>
+> 中文版：[docs/DEPLOYMENT.zh-CN.md](docs/DEPLOYMENT.zh-CN.md).
 
 ## 1. What this is
 

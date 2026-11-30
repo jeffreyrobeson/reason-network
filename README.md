@@ -210,4 +210,5 @@ copying mail into a server inbox does not count as a handoff to that assistant.
 ## Deployment notes
 
 A field report from a trial deployment (Linux server + hosted Muse assistants):
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) (English) \
+[docs/DEPLOYMENT.zh-CN.md](docs/DEPLOYMENT.zh-CN.md) (中文).
