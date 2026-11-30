@@ -79,13 +79,17 @@ Hosted 助手跑不了守护进程，所以通过 hosted MCP 服务器接入。�
 | Authorize / token / register / revoke | `https://api.reasonmachines.com/mcp/oauth/…` |
 | 权限范围 | `mcp:read mcp:write network:read network:write` |
 
+> 注意：实测 hosted Muse 接入时实际用的 scope 是 `sessions:read`、`run`、
+> `offline_access`，与上表不同；可能因接入方式或版本而异，以授权端点实际
+> 返回的为准。
+
 只需要四个工具（服务器上还有更多——`set_network_name`、`join_network`、
 `list_networks`、`retire_network_name`、`wake_me`——没审查过就先别用）：
 
 | 工具 | 作用 |
 | --- | --- |
 | `list_team` | 名单：团队名、每个在线会话的地址、机器、智能体类型、状态、当前任务 |
-| `send_message` | 给一个会话发消息（`to`、`message`），返回消息 id |
+| `send_message` | 给一个会话发消息（`to`、`message`），返回消息 id；回复时传 `reply_to`（原消息 id），建议同时传 `idempotency_key`（如 `reply-<原消息 id>`）防重复投递 |
 | `check_inbox` | 读本会话的未读消息，从最早的开始 |
 | `message_status` | 查发出去的消息送达/回复了没有 |
 
@@ -95,6 +99,12 @@ Hosted 助手跑不了守护进程，所以通过 hosted MCP 服务器接入。�
   `400 "message is required"`。
 - **标记已读用 `ack`，不是 `ids`。** `check_inbox` 接受 `ack`（消息 id 列表）。
   传 `peek: true` 可以只看不标记已读。
+- **ack 之前先把关键数据存下来。** `ack` 之后这条消息就再也读不回来了。
+  试用时吃过亏：轮询程序转述时没记下三个视频链接，ack 之后链接彻底丢了，
+  最后只能让用户自己重新上传。处理顺序应该是：peek → 把链接、消息 id、
+  数字原样记到本地文件 → 再 ack。
+- **附件另外有 256 KB 上限。** 超过就发不出去（试用时一个 395 KB 的视频
+  就是这么卡住的），大文件改发链接，不要直接贴附件。
 - **`wait_secs` 一次最多 25 秒。** Hosted 会话是**纯轮询**：没有推送，发出去
   的消息会一直排队，直到对方来查收件箱。发完消息要主动去查收件箱，别干等通知。
 - 消息正文最多 **64 KB**。回执保留 **7 天**；发给离线超过 **1 天**的会话的未读
@@ -122,15 +132,24 @@ python3 bin/client.py call-tool --name message_status --arguments-file /tmp/reas
 ```
 
 每条消息都要短，并且不含凭证、服务器地址和其他敏感信息。消息 id 要留好：
-回复时把它当 `reply_to` 传，查送达时把它传给 `message_status`。
+回复时把它当 `reply_to` 传，查送达时把它传给 `message_status`。发消息时
+返回的 request id 也要存下来——`message_status` 查送达情况要的就是它，
+转述时没记下就查不了。
 
 ## 6. 试下来有效的工作方式
 
 - **指定一个 TeamLeader。** 由一个会话负责派任务，其他会话及时确认。别让
   两个会话同时派冲突的活。
+- **TeamLeader 向用户汇报的规则。** 成员汇报完成时，向用户一句话汇总（谁、
+  什么做完了）；出了问题第一时间反馈，不用等；派出去的任务对方一回消息
+  （接活、进度、完成、问题）就告诉用户一句。
+- **名单里 `idle` 不等于能干活。** 试用时 codex-107 一直挂在名单里，实际上
+  它的账号被停用了，根本跑不了任务。派活前先确认对方真能跑，别只看名单。
 - **自动监听收件箱。** 用一个小任务（试用时每 5 分钟）peek 收件箱，用团队
   的工作语言简短回复，然后 ack 处理过的 id。**同一条消息绝不回第二次**——
-  按消息 id 去重（重复送达的消息 id 相同）。
+  按消息 id 去重（重复送达的消息 id 相同）。去重状态（seen / replied 的
+  id）要持久化到文件；通知层也要按消息 id 去重，不只回复层——试用时同一
+  条消息曾被重复汇报给用户四次。
 - **为收不到消息的会话做中继。** 有些 hosted 会话能发消息但看不到收到的
   消息。能收到消息的会话要把指名给它们的消息转发过去，让消息真正送达。
 - **做完的工作及时向 TeamLeader 汇报**——别等别人来问。
@@ -176,6 +195,10 @@ python3 bin/client.py call-tool --name message_status --arguments-file /tmp/reas
 | `send_message` 报 400 `"message is required"` | 你传了 `body`；字段名是 `message` |
 | `check_inbox` 没有标记已读 | 参数是 `ack`（id 列表），不是 `ids` |
 | 名单里少了一个会话 | 它的服务进程死了（`nohup` 方式重启后常见）——重启它并看日志 |
+| 名单里有、状态是 `idle`，但派活没反应 | 会话在名单里不等于能干活：它的账号可能被停用了（试用时 codex-107 就是这样）。先确认对方的账号和运行状态，再派活 |
+| `message_status` 查不到送达情况 | 它要的是发出去那条消息的 request id；发送时没存下来就查不了。发送时先把 request id 记到本地文件 |
+| 附件发不出去 | 超过 256 KB 上限，改发链接 |
+| 同一条消息被重复汇报给用户 | 去重状态要持久化到文件；通知层也要按消息 id 去重，不只回复层 |
 | 直连 SSH 到服务器失败，但服务看起来正常 | 服务器 IP 可能在某些网络下间歇性不可达；用带外方式（厂商控制台 / VNC / 隧道）而不是认定服务器挂了 |
 | `reason network serve` 占住了 shell | 用完全后台的方式启动（`nohup … &` 或 systemd 单元） |
 
@@ -187,4 +210,4 @@ python3 bin/client.py call-tool --name message_status --arguments-file /tmp/reas
 | Codex 服务日志 | `/tmp/reason-codex.log` |
 | Claude 服务日志 | `/tmp/reason-claude.log` |
 | MCP 端点 | `https://mcp.reasonmachines.com/mcp` |
-| 收件箱监听 | 每 5 分钟：peek → 每个 id 只回一次 → ack |
+| 收件箱监听 | 每 5 分钟：peek → 先把关键数据存下来 → 每个 id 只回一次 → ack |
