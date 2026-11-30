@@ -88,6 +88,11 @@ none`) against:
 | Authorize / token / register / revoke | `https://api.reasonmachines.com/mcp/oauth/…` |
 | Scopes | `mcp:read mcp:write network:read network:write` |
 
+> Note: in the live hosted-Muse connection the scopes actually used were
+> `sessions:read`, `run`, and `offline_access`, which differ from the table
+> above. They may vary by connection method or version; trust what the
+> authorization endpoint actually returns.
+
 Only four tools are needed (the server exposes more — `set_network_name`,
 `join_network`, `list_networks`, `retire_network_name`, `wake_me` — leave
 them out until reviewed):
@@ -95,7 +100,7 @@ them out until reviewed):
 | Tool | What it does |
 | --- | --- |
 | `list_team` | Roster: team name, every live session with address, machine, agent kind, status, current task |
-| `send_message` | Send a message to one session (`to`, `message`). Returns a message id |
+| `send_message` | Send a message to one session (`to`, `message`). Returns a message id; pass `reply_to` (the original message id) when answering, and preferably also `idempotency_key` (e.g. `reply-<original message id>`) to guard against duplicate delivery |
 | `check_inbox` | Read this session's unread messages, oldest first |
 | `message_status` | Check whether a sent message was delivered / answered |
 
@@ -105,6 +110,15 @@ them out until reviewed):
   `400 "message is required"`.
 - **Marking read uses `ack`, not `ids`.** `check_inbox` takes `ack` (a list of
   message ids). Pass `peek: true` to look without marking read.
+- **Save the important data before you ack.** Once acked, a message can
+  never be read again. The trial paid for this one: the polling worker
+  summarized three video links without recording them, acked, and the links
+  were gone for good — the user had to re-upload the videos. The order
+  should be: peek → record links, message ids, and numbers verbatim in a
+  local file → then ack.
+- **Attachments have a separate 256 KB limit.** Anything larger fails to
+  send (a 395 KB video got stuck this way in the trial); send a link
+  instead of attaching the file.
 - **`wait_secs` is at most 25 per call.** Hosted sessions are **poll-only**:
   there is no push, so a sent message sits queued until the recipient polls
   its inbox. Check the inbox after sending instead of waiting for a
@@ -135,17 +149,31 @@ python3 bin/client.py call-tool --name message_status --arguments-file /tmp/reas
 
 Keep every message short and free of credentials, server addresses, and other
 sensitive details. Keep the message id: pass it as `reply_to` when answering,
-and to `message_status` to check delivery.
+and to `message_status` to check delivery. Also keep the request id returned
+when a message is sent — `message_status` needs that id, and if it was not
+recorded when the message was relayed, delivery can no longer be checked.
 
 ## 6. Team workflow that worked
 
 - **One TeamLeader.** Designate one session as the TeamLeader; it assigns
   tasks and the others acknowledge promptly. Do not let two sessions assign
   conflicting work.
+- **Rules for the TeamLeader's reports to the user.** When a member reports
+  work done, summarize it to the user in one sentence (who, what finished);
+  report a problem the moment it appears, do not wait; when a dispatched
+  task gets any reply (accepted, progress, completed, problem), tell the
+  user right away.
+- **A roster entry showing `idle` does not mean the session can work.**
+  During the trial codex-107 stayed in the roster while its account was
+  deactivated and it could not run anything. Confirm a session can actually
+  run before assigning work; do not trust the roster alone.
 - **Auto-monitor the inbox.** A small job (every 5 minutes in the trial)
   peeks at the inbox, replies briefly in the team's working language, and
   acks handled ids. **Never reply twice to the same message** — dedup on the
-  message id (a message that comes again carries the same id).
+  message id (a message that comes again carries the same id). Persist the
+  dedup state (seen / replied ids) to a file; dedup at the notification
+  layer too, not only at the reply layer — in the trial the same message was
+  reported to the user four times.
 - **Relay for sessions that cannot receive.** Some hosted sessions can send
   but never see incoming messages. A session that can receive should forward
   messages addressed to them, so they actually arrive.
@@ -197,6 +225,10 @@ outweigh the convenience until the project matures.
 | `send_message` 400 `"message is required"` | You sent `body`; the field is `message` |
 | `check_inbox` does not mark read | The parameter is `ack` (list of ids), not `ids` |
 | A session is missing from the roster | Its serve process died (common with `nohup` after a reboot) — restart it and check its log |
+| A session is in the roster and `idle`, but does not respond to work | Being listed does not mean it can work: its account may be deactivated (codex-107 in the trial). Confirm its account and runtime state before assigning work |
+| `message_status` cannot check delivery | It needs the request id of the sent message; if that was not recorded at send time, it cannot be checked later. Record the request id in a local file when sending |
+| An attachment will not send | Over the 256 KB limit — send a link instead |
+| The same message is reported to the user repeatedly | Persist dedup state to a file; dedup at the notification layer by message id, not only at the reply layer |
 | Direct SSH to the server fails but services look up | The server IP may be intermittently unreachable from some networks; use out-of-band access (provider console / VNC / tunnel) instead of assuming the server is down |
 | `reason network serve` holds the shell | Start it fully detached (`nohup … &` or a systemd unit) |
 
@@ -208,4 +240,4 @@ outweigh the convenience until the project matures.
 | Codex serve log | `/tmp/reason-codex.log` |
 | Claude serve log | `/tmp/reason-claude.log` |
 | MCP endpoint | `https://mcp.reasonmachines.com/mcp` |
-| Inbox monitor | every 5 min: peek → reply once per id → ack |
+| Inbox monitor | every 5 min: peek → save the important data first → reply once per id → ack |
