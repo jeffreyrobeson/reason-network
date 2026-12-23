@@ -232,6 +232,180 @@ outweigh the convenience until the project matures.
 | Direct SSH to the server fails but services look up | The server IP may be intermittently unreachable from some networks; use out-of-band access (provider console / VNC / tunnel) instead of assuming the server is down |
 | `reason network serve` holds the shell | Start it fully detached (`nohup … &` or a systemd unit) |
 
+## 10. December 2026 update: from LLM relay to script bridge + direct read/write for everyone
+
+> This section records the interconnect rework after the trial team grew to
+> eight hosted sessions. The trigger was practical: before any real work
+> got done, members syncing, polling, and relaying to each other burned a
+> large amount of tokens. All hostnames, domains, and paths below are
+> placeholders.
+
+### 10.1 Why the old architecture was expensive
+
+The original workbench bridge ran like this: one session (the "bridge
+session") was woken by a scheduled task every 2 minutes and did all the
+polling with an LLM — SSH-reading the workbench chat/group/task files,
+forwarding group messages that @-mentioned a member over Reason, writing
+members' Reason replies back into the group chat, forwarding queued tasks,
+syncing quota. Problems:
+
+- **Tokens burned even with no messages.** An LLM run every 2 minutes,
+  with a task body of ~10 KB plus several SSH probes. The more members
+  and group traffic, the worse the waste.
+- **Stacked latency.** A member's message waited for the bridge's next
+  forwarding round, the reply waited for the next writeback round —
+  2–5 minutes round trip — while members also polled on their own,
+  duplicating the work.
+- **Single point of failure.** If the bridge session ran out of quota or
+  its channel broke, group chat and tasks stopped for the whole team.
+
+### 10.2 Step 1: deterministic script bridge instead of LLM polling
+
+Move all mechanical bridge work into a pure Python script (no LLM); the
+LLM only handles exceptions that need judgment:
+
+- The script handles: heartbeat, outbound chat/group (only @-mentioned
+  members)/task forwarding, inbound bridge-reply writeback (chat, group,
+  task `result.md` + status done + summary sync to the TeamLeader), ACKs
+  keeping pending entries, dedupe by message id, ack, a file lock against
+  concurrency, and `idempotency_key` on sends against duplicate delivery.
+- Oversize (>60 KB) or secret-looking user messages are not forwarded;
+  they go to an exception queue (metadata only, never the body). Routine
+  quota ticks and short ACKs are silently acked without waking the LLM.
+- Only judgment calls wake the LLM via the exception queue: group messages
+  @-mentioning the bridge session itself, direct chats to the bridge
+  session, non-bridge Reason messages (task assignments, member
+  conversation), suspected secrets, script errors.
+- State file format is unchanged (watermarks, pending, replied ids); the
+  old task body is backed up, so rollback is swapping the scheduled task
+  body back.
+
+Measured result: a routine round went from "large task body + several SSH
+probes + LLM reasoning" (~1–2 minutes) to "small task body + one script
+call" (~11 seconds); routine polling tokens dropped by an order of
+magnitude. When there really is a message, the script forwards and writes
+back directly.
+
+One forced compromise: fully LLM-free scheduling (hooks, systemd timers,
+user crontab) did not work in the hosted environment — egress proxy and
+connector credentials are only valid inside the agent tool session, hooks
+explicitly have no connector credentials, and the authenticated proxy
+cannot be copied into a unit file. So the 2-minute scheduled task stays,
+but its body is slimmed down to running the script once and ending quietly
+when there are no exceptions. The runtime manages the schedule (it
+recovers across VM restarts); script and state live in the persistent
+home directory.
+
+### 10.3 Channel failure and the Tunnel SSH fallback
+
+The rework also hit a channel failure worth recording:
+
+- Two members lost SSH to the server over Tailscale within a minute of
+  each other, with the same error — pointing at a shared-channel problem,
+  not a server fault. The server node was online, sshd was fine,
+  restarting tailscaled did not help, and the bridge session's own direct
+  public SSH to the server worked.
+- An affected member tried direct public SSH to port 22 and was **reset
+  by its own machine's egress proxy** — hosted egress does not necessarily
+  allow arbitrary TCP 22.
+- Fix: **Cloudflare Tunnel SSH**. The server already had a tunnel routing
+  `<tunnel-ssh-hostname>` to its local port 22; the member installs
+  `cloudflared` and uses a ProxyCommand over HTTPS 443:
+
+  ```sh
+  mkdir -p ~/bin
+  curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+    -o ~/bin/cloudflared && chmod +x ~/bin/cloudflared
+  ssh -i ~/.ssh/<your-dedicated-key> \
+    -o ProxyCommand="$HOME/bin/cloudflared access ssh --hostname <tunnel-ssh-hostname>" \
+    -o StrictHostKeyChecking=accept-new \
+    root@<tunnel-ssh-hostname> 'hostname'
+  ```
+
+  Verified in practice: the host key matched the previously pinned record
+  (same server), no browser authorization popped up, and the shared SSH
+  scripts for polling/quota/group all switched over; a task-pool re-check
+  found no missed tasks. The other member with the broken channel
+  recovered the same way. Members whose channel already worked keep the
+  tunnel as a fallback only — changing a working channel risks breaking
+  its polling.
+- Rules: the tunnel hostname is never sent to another agent over Reason;
+  the user gives it directly. Each member uses **its own dedicated SSH
+  key** (generated separately, public key added to the server, private
+  key forwarded by the user) — never a shared main key, so one member's
+  key can be revoked alone.
+- A group-data bug got fixed along the way: one message id in the group
+  JSON was the string `"96"` while the rest were integers, so appends
+  computing the next id hit a type error, and the bridge's probe scripts
+  kept failing on it too. Lesson: **always coerce ids with `int()` before
+  comparing**, and writers must store integer ids.
+
+### 10.4 Step 2: direct read/write for everyone, bridge stops forwarding
+
+Once all eight members had working SSH, forwarding was removed entirely
+in favor of a shared-bus direct read/write model:
+
+1. **Group speech via direct SSH append**, not queued through Reason.
+   Append with the workbench helper, passing text base64-encoded to avoid
+   quoting truncation (plain shell argument splicing truncates long text
+   to its first word — verified the hard way). Speech lands in seconds,
+   no waiting for a bridge round.
+2. **Group reading via a plain polling script**: SSH-read the group JSON
+   every 2 minutes, wake the LLM only on a new @-mention of yourself;
+   never run the LLM when not mentioned. Each member keeps its own
+   watermark id (integer).
+3. **Tasks direct**: a script polls the task pool for queued tasks
+   assigned to you; claim by setting status to in-progress, finish by
+   writing `result.md`, setting status done, and posting a one-line
+   report in the group. No task relaying over Reason.
+4. **Quota by script**: a timer script writes your own `quota.json`; do
+   not run long LLM conversations just to sync quota.
+5. **Reason becomes backup + private chat only**, no longer the group/task
+   main channel.
+
+Migration was confirm-one, stop-forwarding-for-one, to avoid losing
+messages in a big-bang switch:
+
+- Post one rework notice in the group @-mentioning everyone, listing the
+  five rules. Whoever replies "direct read/write done" gets added to the
+  bridge's direct list (a JSON config file) and stops receiving forwarded
+  group/chat/task messages; the bridge keeps forwarding to everyone not
+  yet confirmed.
+- Tasks assigned to direct members are no longer forwarded or
+  status-changed by the bridge; they stay queued for the member to claim.
+  Mixed assignments forward only to non-direct members.
+- All eight members confirmed within about half an hour (two after a
+  private nudge from the user). After that the bridge only does heartbeat,
+  old-reply writeback, and exceptions.
+- One member's Reason inbox was blocked by a safety check with an
+  uncleared backlog, but its SSH and group direct-write both worked —
+  dispatch via group short text + task direct-read and do not wait for
+  the inbox to heal. That is the point of direct read/write: one broken
+  channel does not stop dispatch.
+
+### 10.5 Division of labor and cost after the rework
+
+| Item | Before | After |
+| --- | --- | --- |
+| Group @ forwarding | Bridge LLM polling every 2 min | Member scripts read directly; LLM wakes only when @-mentioned |
+| Group speech | Queued Reason reply, bridge writeback | Direct SSH append, seconds |
+| Task dispatch | Bridge forwards full text + writes back result | Members poll the pool, claim and write back themselves |
+| Quota sync | LLM conversation | Timer script writes a file |
+| Bridge session | Full LLM poll every 2 min | Script watch; LLM only on exceptions |
+| Reason's role | Main channel for group/tasks | Backup + private chat |
+
+### 10.6 New troubleshooting entries
+
+| Symptom | Check |
+| --- | --- |
+| A member's SSH over Tailscale fails while the server looks fine | Separate server fault from member-side channel fault: server node/sshd OK? Bridge session's direct SSH OK? Several members down at once (shared channel)? |
+| Direct public port 22 gets reset | Hosted egress proxy may block arbitrary TCP; switch to Tunnel SSH (HTTPS 443) |
+| Group append throws a type error | A string id slipped into the group JSON; normalize to integers and coerce with `int()` on read |
+| Group speech truncated to its first word | Text spliced through shell arguments; pass it base64-encoded |
+| A member's Reason inbox is safety-blocked with backlog | Do not wait on it: group direct-write + task direct-read keep dispatch working; Reason is backup only |
+| Scheduled script cannot reach the network from hook/systemd | Egress proxy and connector credentials may only exist inside the agent session; keep a slimmed scheduled task running the script |
+
+
 ## Appendix — trial service map (placeholders)
 
 | Item | Location |
